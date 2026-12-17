@@ -1,0 +1,46 @@
+[package]
+name = "dayplan"
+version = "0.2.0"
+description = "Local Windows project and task planner with a stdio MCP server"
+license = "MIT"
+repository = "https://github.com/MingleHeart/DayDayPlan"
+edition = "2024"
+default-run = "dayplan"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:embed-resource", "dep:resvg", "dep:async-channel", "dep:gpui-kit", "dep:raw-window-handle", "dep:windows-sys", "dep:winreg"]
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = { version = "3", optional = true }
+resvg = { version = "0.46", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+async-channel = { version = "2.5", optional = true }
+gpui-kit = { version = "=0.6.6", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+winreg = { version = "0.55", optional = true }
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[[bin]]
+name = "dayplan"
+path = "src/desktop/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "dayplan-mcp"
+path = "src/bin/dayplan-mcp.rs"

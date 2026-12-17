@@ -1,0 +1,38 @@
+# Cargo builds, local registry cache and distribution packages
+/target/
+/dist/
+*.pdb
+*.exe
+*.msi
+*.zip
+
+# SQLite stores, journals and local backups
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.sqlite*.bak
+*.db.bak
+
+# Local environment and logs
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.bak
+*.pfx
+*.p12
+*.key
+*.pem
+
+# Editor and OS files
+/.idea/
+/.vscode/
+/.vs/
+*.swp
+Thumbs.db
+[Dd]esktop.ini
+.DS_Store
