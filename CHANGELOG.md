@@ -1,5 +1,12 @@
 # 版本记录
 
+## [v0.3.0](https://github.com/MingleHeart/DayDayPlan/releases/tag/v0.3.0) · 2026-12-17
+
+- 新增「今日历史」，支持日期范围、快捷日期、关键词和分页。可查询项目、计划、工作记录和步骤。
+- 在「设置」中新增「项目仓库」链接，点击即可用默认浏览器打开 GitHub 仓库。
+- 增加 MCP 工具 `search_today_history`，客户端可读取历史快照。
+- 数据库升级到版本 3。移出今天保留当天快照，删除原计划同步删除其历史。升级前请备份数据库，并同步更新桌面版和 MCP 服务。
+
 ## [v0.2.0](https://github.com/MingleHeart/DayDayPlan/releases/tag/v0.2.0) · 2026-12-17
 
 首个公开发布的 Windows x64 版本。下载 `Dayplan-v0.2.0-windows-x64.zip`，解压后运行 `dayplan.exe`。使用 Agent 时，可将同目录的 `dayplan-mcp.exe` 配置到 MCP 客户端。

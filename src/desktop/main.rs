@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod history;
+#[cfg(windows)]
 mod model;
 #[cfg(windows)]
 mod quick;
@@ -158,6 +160,7 @@ fn main() {
 
     application.run(move |cx| {
         gpui_kit::init(cx);
+        component::set_locale("zh-CN");
         Theme::change(ThemeMode::Light, None, cx);
         if can_run_in_background {
             cx.set_quit_mode(QuitMode::Explicit);

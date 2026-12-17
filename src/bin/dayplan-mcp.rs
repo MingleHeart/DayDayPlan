@@ -34,6 +34,15 @@ struct UpdatePlan {
 }
 
 #[derive(Deserialize)]
+struct HistorySearch {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    keyword: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct ListPlans {
     project_id: Option<i64>,
     #[serde(default)]
@@ -59,6 +68,9 @@ fn tools() -> Value {
         tool("rename_project", "Rename a project.", json!({"project_id":id,"name":title}), &["project_id","name"]),
         tool("list_plans", "List plans with work notes and steps. in_today reflects manual choices for the local day, otherwise due today or unfinished overdue. Set today_only to filter.",
             json!({"project_id":id,"today_only":{"type":"boolean"}}), &[]),
+        tool("search_today_history", "Search read-only Today snapshots by inclusive local dates (YYYY-MM-DD) and text in projects, plans, steps and notes. Latest first. legacy=true means the content was reconstructed at upgrade. Includes removed plans.",
+            json!({"start_date":{"type":"string"},"end_date":{"type":"string"},"keyword":{"type":"string"},
+                   "limit":{"type":"integer","minimum":1,"maximum":100,"default":30},"offset":{"type":"integer","minimum":0}}), &[]),
         tool("get_plan", "Read one plan including notes and steps.", json!({"plan_id":id}), &["plan_id"]),
         tool("create_plan", "Create a plan. Omit project_id for the default project (临时代办).",
             json!({"project_id":id,"title":title,"notes":notes,"due_date":due}), &["title"]),
@@ -95,6 +107,16 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
         "list_plans" => {
             let args: ListPlans = serde_json::from_value(args.clone())?;
             Ok(json!({"plans": store.plans(args.project_id, args.today_only)?}))
+        }
+        "search_today_history" => {
+            let args: HistorySearch = serde_json::from_value(args.clone())?;
+            Ok(serde_json::to_value(store.search_today_history(
+                args.start_date.as_deref(),
+                args.end_date.as_deref(),
+                args.keyword.as_deref().unwrap_or_default(),
+                args.limit.unwrap_or(30),
+                args.offset.unwrap_or(0),
+            )?)?)
         }
         "get_plan" => Ok(json!({"plan": store.plan(argument(args, "plan_id")?)?})),
         "create_plan" => {

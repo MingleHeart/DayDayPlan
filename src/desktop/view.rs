@@ -1,4 +1,5 @@
 use crate::{
+    history::HistoryView,
     model::Model,
     style::*,
     titlebar::{Bar, titlebar},
@@ -15,7 +16,7 @@ static EMPTY_LIST: LazyLock<Arc<Image>> = LazyLock::new(|| {
 });
 
 use dayplan::store::{INBOX, INBOX_NAME, Plan, Step};
-use gpui_kit::component::{Icon, IconName};
+use gpui_kit::component::{Icon, IconName, link::Link};
 use gpui_kit::{base::StyledExt, prelude::FluentBuilder};
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -25,6 +26,7 @@ use gpui_kit::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Today,
+    History,
     All,
     Project(i64),
 }
@@ -56,6 +58,7 @@ struct Detail {
 pub struct MainView {
     data: Entity<Model>,
     scope: Scope,
+    history: Entity<HistoryView>,
     capture: Entity<InputState>,
     detail: Option<Detail>,
     project_form: Option<ProjectForm>,
@@ -75,6 +78,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let history = cx.new(|cx| HistoryView::new(data.clone(), window, cx));
         let capture =
             cx.new(|cx| InputState::new(window, cx).placeholder("写下一项计划，按 Enter 添加"));
         cx.subscribe_in(&capture, window, |this, _, event, window, cx| {
@@ -84,6 +88,9 @@ impl MainView {
         })
         .detach();
         cx.observe(&data, |this, model, cx| {
+            if this.scope == Scope::History {
+                this.history.update(cx, |view, cx| view.refresh(cx));
+            }
             let model = model.read(cx);
             if let Scope::Project(id) = this.scope
                 && !model.projects.iter().any(|project| project.id == id)
@@ -103,6 +110,7 @@ impl MainView {
         Self {
             data,
             scope: Scope::Today,
+            history,
             capture,
             detail: None,
             project_form: None,
@@ -133,6 +141,9 @@ impl MainView {
     fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         self.settings = false;
         self.scope = scope;
+        if scope == Scope::History {
+            self.history.update(cx, |view, cx| view.refresh(cx));
+        }
         self.detail = None;
         self.project_form = None;
         self.confirm_project_delete = false;
@@ -147,6 +158,7 @@ impl MainView {
         }
         let model = self.data.read(cx);
         let (project, date) = match self.scope {
+            Scope::History => return,
             Scope::Today => (INBOX, Some(model.date.as_str())),
             Scope::All => (INBOX, None),
             Scope::Project(project) => (project, None),
@@ -295,11 +307,12 @@ impl MainView {
         &self,
         scope: Scope,
         name: impl Into<SharedString>,
-        count: usize,
+        count: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (id, mark) = match scope {
             Scope::Today => ("today".to_owned(), IconName::Sun),
+            Scope::History => ("history".to_owned(), IconName::Calendar),
             Scope::All => ("all".to_owned(), IconName::FileText),
             Scope::Project(INBOX) => ("inbox".to_owned(), IconName::Inbox),
             Scope::Project(id) => (format!("project-{id}"), IconName::Folder),
@@ -326,12 +339,14 @@ impl MainView {
                 MUTED
             })))
             .child(div().flex_1().min_w_0().truncate().child(name.into()))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(if selected { FOREST } else { MUTED }))
-                    .child(count.to_string()),
-            )
+            .when_some(count, |row, count| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if selected { FOREST } else { MUTED }))
+                        .child(count.to_string()),
+                )
+            })
             .into_any_element()
     }
 
@@ -373,8 +388,9 @@ impl MainView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(self.nav(Scope::Today, "今天", today, cx))
-                    .child(self.nav(Scope::All, "全部计划", total, cx)),
+                    .child(self.nav(Scope::Today, "今天", Some(today), cx))
+                    .child(self.nav(Scope::All, "全部计划", Some(total), cx))
+                    .child(self.nav(Scope::History, "今日历史", None, cx)),
             )
             .child(
                 div()
@@ -439,7 +455,7 @@ impl MainView {
                             .overflow_y_scroll()
                             .gap_1()
                             .children(projects.into_iter().map(|(id, name, count)| {
-                                self.nav(Scope::Project(id), name, count, cx)
+                                self.nav(Scope::Project(id), name, Some(count), cx)
                             })),
                     ),
             )
@@ -575,6 +591,7 @@ impl MainView {
             _ => None,
         };
         let title = match self.scope {
+            Scope::History => unreachable!("history has its own view"),
             Scope::Today => "今天".to_owned(),
             Scope::All => "全部计划".to_owned(),
             Scope::Project(_) => project
@@ -587,6 +604,7 @@ impl MainView {
             .plans
             .iter()
             .filter(|plan| match self.scope {
+                Scope::History => false,
                 Scope::Today => plan.in_today,
                 Scope::All => true,
                 Scope::Project(id) => plan.project_id == id,
@@ -752,7 +770,7 @@ impl MainView {
                                 )
                                 .child(div().mt_2().text_lg().font_semibold().child(
                                     match self.scope {
-                                        Scope::Today => "今天还没有计划",
+                                        Scope::Today | Scope::History => "今天还没有计划",
                                         Scope::All => "还没有计划",
                                         Scope::Project(_) => "这个项目还没有计划",
                                     },
@@ -1025,7 +1043,7 @@ impl MainView {
                         subtle(
                             "delete-plan",
                             if detail.confirm_delete {
-                                "确认删除计划和步骤"
+                                "确认删除计划、步骤和历史"
                             } else {
                                 "删除计划"
                             },
@@ -1060,6 +1078,8 @@ impl MainView {
     }
 
     fn preferences(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
         div()
             .id("settings-scroll")
             .overflow_y_scroll()
@@ -1126,6 +1146,25 @@ impl MainView {
                                     .child(windows::HOTKEY),
                             ),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .child(div().font_semibold().child("项目仓库"))
+                            .child(
+                                Link::new("repository")
+                                    .href(REPOSITORY)
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .py_1()
+                                    .text_color(rgb(FOREST))
+                                    .child(REPOSITORY)
+                                    .child(Icon::new(IconName::ExternalLink).size(px(15.))),
+                            ),
+                    )
                     .when(self.tray_available, |panel| {
                         panel.child(
                             div().text_sm().text_color(rgb(MUTED)).child(
@@ -1179,7 +1218,10 @@ impl Render for MainView {
                         row.child(self.sidebar(cx))
                     })
                     .when(self.settings, |row| row.child(self.preferences(cx)))
-                    .when(!self.settings, |row| {
+                    .when(!self.settings && self.scope == Scope::History, |row| {
+                        row.child(self.history.clone())
+                    })
+                    .when(!self.settings && self.scope != Scope::History, |row| {
                         row.child(self.overview(cx))
                             .when_some(self.detail.as_ref(), |row, detail| {
                                 row.child(self.details(detail, cx))

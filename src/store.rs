@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+
+mod history;
+use history::Capture;
+pub use history::{HistoryEntry, HistoryPage};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -16,7 +21,7 @@ pub struct Project {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     pub id: i64,
     pub project_id: i64,
@@ -28,7 +33,7 @@ pub struct Plan {
     pub steps: Vec<Step>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Step {
     pub id: i64,
     pub title: String,
@@ -36,7 +41,7 @@ pub struct Step {
     pub completed: bool,
 }
 
-pub struct Store(Connection);
+pub struct Store(Connection, RefCell<String>);
 
 // Manual choices take precedence for one local day. Both list and single-plan
 // reads use this projection, including queries from the MCP service.
@@ -98,7 +103,7 @@ impl Store {
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version <= 2, "数据库来自较新版本，请升级 Dayplan");
+        ensure!(version <= 3, "数据库来自较新版本，请升级 Dayplan");
         if version == 0 {
             let tx = db.unchecked_transaction()?;
             tx.execute_batch(
@@ -166,7 +171,12 @@ impl Store {
             )?;
             tx.commit()?;
         }
-        Ok(Self(db))
+        let store = Self(db, RefCell::default());
+        if version < 3 {
+            store.migrate_history()?;
+        }
+        store.ensure_today()?;
+        Ok(store)
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
@@ -191,29 +201,30 @@ impl Store {
     }
 
     pub fn rename_project(&self, id: i64, name: &str) -> Result<()> {
-        ensure!(id != INBOX, "{INBOX_NAME}名称固定");
-        let changed = self
-            .0
-            .execute(
-                "UPDATE projects SET name = ? WHERE id = ?",
-                params![title(name)?, id],
-            )
-            .context("无法重命名项目，请确认名称未使用")?;
-        ensure!(changed == 1, "项目不存在");
-        Ok(())
+        self.write(|db, _| {
+            ensure!(id != INBOX, "{INBOX_NAME}名称固定");
+            let changed = db
+                .execute(
+                    "UPDATE projects SET name = ? WHERE id = ?",
+                    params![title(name)?, id],
+                )
+                .context("无法重命名项目，请确认名称未使用")?;
+            ensure!(changed == 1, "项目不存在");
+            Ok(((), Capture::Day))
+        })
     }
 
     pub fn delete_project(&self, id: i64) -> Result<()> {
-        ensure!(id != INBOX, "{INBOX_NAME}不能删除");
-        let transaction = self.0.unchecked_transaction()?;
-        transaction.execute(
-            "UPDATE plans SET project_id = ? WHERE project_id = ?",
-            [INBOX, id],
-        )?;
-        let changed = transaction.execute("DELETE FROM projects WHERE id = ?", [id])?;
-        ensure!(changed == 1, "项目不存在");
-        transaction.commit()?;
-        Ok(())
+        self.write(|db, _| {
+            ensure!(id != INBOX, "{INBOX_NAME}不能删除");
+            db.execute(
+                "UPDATE plans SET project_id = ? WHERE project_id = ?",
+                [INBOX, id],
+            )?;
+            let changed = db.execute("DELETE FROM projects WHERE id = ?", [id])?;
+            ensure!(changed == 1, "项目不存在");
+            Ok(((), Capture::Day))
+        })
     }
 
     pub fn create_plan(
@@ -223,13 +234,15 @@ impl Store {
         notes: &str,
         due: Option<&str>,
     ) -> Result<i64> {
-        self.0
-            .execute(
+        self.write(|db, _| {
+            db.execute(
                 "INSERT INTO plans(project_id, title, notes, due_date) VALUES (?, ?, ?, ?)",
                 params![project, title(name)?, notes, validate_date(due)?],
             )
             .context("无法新建计划，请确认项目存在")?;
-        Ok(self.0.last_insert_rowid())
+            let id = db.last_insert_rowid();
+            Ok((id, Capture::Plan(id)))
+        })
     }
 
     pub fn update_plan(
@@ -240,35 +253,38 @@ impl Store {
         notes: &str,
         due: Option<&str>,
     ) -> Result<()> {
-        let changed = self
-            .0
-            .execute(
+        self.write(|db, _| {
+            let changed = db.execute(
                 "UPDATE plans SET project_id = ?, title = ?, notes = ?, due_date = ? WHERE id = ?",
                 params![project, title(name)?, notes, validate_date(due)?, id],
-            )
-            .context("无法保存计划，请确认项目存在")?;
-        ensure!(changed == 1, "计划不存在");
-        Ok(())
+            ).context("无法保存计划，请确认项目存在")?;
+            ensure!(changed == 1, "计划不存在");
+            Ok(((), Capture::Plan(id)))
+        })
     }
 
     pub fn set_plan_today(&self, id: i64, included: bool) -> Result<()> {
-        let changed = self.0.execute(
-            "INSERT INTO plan_day_overrides(plan_id, day, included)
+        self.write(|db, day| {
+            let changed = db.execute(
+                "INSERT INTO plan_day_overrides(plan_id, day, included)
              SELECT id, ?2, ?3 FROM plans WHERE id = ?1
              ON CONFLICT(plan_id) DO UPDATE SET day = excluded.day, included = excluded.included",
-            params![id, today(), included],
-        )?;
-        ensure!(changed == 1, "计划不存在");
-        Ok(())
+                params![id, day, included],
+            )?;
+            ensure!(changed == 1, "计划不存在");
+            Ok(((), Capture::Plan(id)))
+        })
     }
 
     pub fn complete_plan(&self, id: i64, completed: bool) -> Result<()> {
-        let changed = self.0.execute(
-            "UPDATE plans SET completed = ? WHERE id = ?",
-            params![completed, id],
-        )?;
-        ensure!(changed == 1, "计划不存在");
-        Ok(())
+        self.write(|db, _| {
+            let changed = db.execute(
+                "UPDATE plans SET completed = ? WHERE id = ?",
+                params![completed, id],
+            )?;
+            ensure!(changed == 1, "计划不存在");
+            Ok(((), Capture::Plan(id)))
+        })
     }
 
     pub fn save_plan(
@@ -279,29 +295,30 @@ impl Store {
         notes: &str,
         due: Option<&str>,
     ) -> Result<()> {
-        let changed = self
-            .0
-            .execute(
-                "UPDATE plans SET project_id = ?1, title = ?2, notes = ?3, due_date = ?4
+        self.write(|db, _| {
+            let changed = db
+                .execute(
+                    "UPDATE plans SET project_id = ?1, title = ?2, notes = ?3, due_date = ?4
              WHERE id = ?5 AND project_id = ?6 AND title = ?7 AND notes = ?8 AND due_date IS ?9",
-                params![
-                    project,
-                    title(name)?,
-                    notes,
-                    validate_date(due)?,
-                    original.id,
-                    original.project_id,
-                    original.title,
-                    original.notes,
-                    original.due_date
-                ],
-            )
-            .context("无法保存计划，请确认项目存在")?;
-        ensure!(
-            changed == 1,
-            "计划已更新或删除。请保留需要的修改，再重新打开计划"
-        );
-        Ok(())
+                    params![
+                        project,
+                        title(name)?,
+                        notes,
+                        validate_date(due)?,
+                        original.id,
+                        original.project_id,
+                        original.title,
+                        original.notes,
+                        original.due_date
+                    ],
+                )
+                .context("无法保存计划，请确认项目存在")?;
+            ensure!(
+                changed == 1,
+                "计划已更新或删除。请保留需要的修改，再重新打开计划"
+            );
+            Ok(((), Capture::Plan(original.id)))
+        })
     }
 
     pub fn delete_plan(&self, id: i64) -> Result<()> {
@@ -311,7 +328,7 @@ impl Store {
     }
 
     pub fn plans(&self, project: Option<i64>, today_only: bool) -> Result<Vec<Plan>> {
-        self.plans_on(&today(), project, today_only)
+        self.plans_on(&self.ensure_today()?, project, today_only)
     }
 
     fn plans_on(&self, day: &str, project: Option<i64>, today_only: bool) -> Result<Vec<Plan>> {
@@ -334,11 +351,12 @@ impl Store {
     }
 
     pub fn plan(&self, id: i64) -> Result<Plan> {
+        let day = self.ensure_today()?;
         let transaction = self.0.unchecked_transaction()?;
         let mut plan = transaction
             .query_row(
                 &format!("{PLAN_SELECT} WHERE p.id = ?2"),
-                params![today(), id],
+                params![day, id],
                 Self::read_plan,
             )
             .optional()?
@@ -362,7 +380,7 @@ impl Store {
     }
 
     fn steps(db: &Connection, plan: i64) -> Result<Vec<Step>> {
-        let mut query = db.prepare(
+        let mut query = db.prepare_cached(
             "SELECT id, title, notes, completed FROM steps WHERE plan_id = ? ORDER BY id",
         )?;
         Ok(query
@@ -378,37 +396,56 @@ impl Store {
     }
 
     pub fn create_step(&self, plan: i64, name: &str, notes: &str) -> Result<i64> {
-        self.0
-            .execute(
+        self.write(|db, _| {
+            db.execute(
                 "INSERT INTO steps(plan_id, title, notes) VALUES (?, ?, ?)",
                 params![plan, title(name)?, notes],
             )
             .context("无法添加步骤，请确认计划存在")?;
-        Ok(self.0.last_insert_rowid())
+            Ok((db.last_insert_rowid(), Capture::Plan(plan)))
+        })
     }
 
     pub fn update_step(&self, id: i64, name: &str, notes: &str) -> Result<()> {
-        let changed = self.0.execute(
-            "UPDATE steps SET title = ?, notes = ? WHERE id = ?",
-            params![title(name)?, notes, id],
-        )?;
-        ensure!(changed == 1, "步骤不存在");
-        Ok(())
+        self.write(|db, _| {
+            let plan = db
+                .query_row(
+                    "UPDATE steps SET title = ?, notes = ? WHERE id = ? RETURNING plan_id",
+                    params![title(name)?, notes, id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("步骤不存在")?;
+            Ok(((), Capture::Plan(plan)))
+        })
     }
 
     pub fn complete_step(&self, id: i64, completed: bool) -> Result<()> {
-        let changed = self.0.execute(
-            "UPDATE steps SET completed = ? WHERE id = ?",
-            params![completed, id],
-        )?;
-        ensure!(changed == 1, "步骤不存在");
-        Ok(())
+        self.write(|db, _| {
+            let plan = db
+                .query_row(
+                    "UPDATE steps SET completed = ? WHERE id = ? RETURNING plan_id",
+                    params![completed, id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("步骤不存在")?;
+            Ok(((), Capture::Plan(plan)))
+        })
     }
 
     pub fn delete_step(&self, id: i64) -> Result<()> {
-        let changed = self.0.execute("DELETE FROM steps WHERE id = ?", [id])?;
-        ensure!(changed == 1, "步骤不存在");
-        Ok(())
+        self.write(|db, _| {
+            let plan = db
+                .query_row(
+                    "DELETE FROM steps WHERE id = ? RETURNING plan_id",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("步骤不存在")?;
+            Ok(((), Capture::Plan(plan)))
+        })
     }
 }
 
