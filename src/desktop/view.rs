@@ -6,7 +6,10 @@ use crate::{
     windows,
 };
 use anyhow::Result;
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock},
+};
 
 static EMPTY_LIST: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
@@ -23,12 +26,33 @@ use gpui_kit::{
     *,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Scope {
     Today,
     History,
     All,
+    Completed,
     Project(i64),
+}
+
+impl Scope {
+    fn grouped(self) -> bool {
+        matches!(self, Self::All | Self::Completed)
+    }
+
+    fn empty_message(self, plans: &[Plan]) -> (&'static str, &'static str) {
+        match self {
+            Self::Today => ("今天还没有计划", "在上方添加，或点击其他计划旁的太阳图标。"),
+            Self::Completed => ("还没有已完成的计划", "勾选计划后，可在这里按项目查看。"),
+            Self::All if !plans.is_empty() => Self::ALL_DONE,
+            Self::Project(id) if plans.iter().any(|plan| plan.project_id == id) => Self::ALL_DONE,
+            Self::All | Self::Project(_) => ("还没有计划", "在上方输入计划，按 Enter 添加。"),
+            Self::History => unreachable!("history has its own view"),
+        }
+    }
+
+    const ALL_DONE: (&'static str, &'static str) =
+        ("计划已全部完成", "可在「已完成」中查看或恢复计划。");
 }
 
 struct ProjectForm {
@@ -58,6 +82,7 @@ struct Detail {
 pub struct MainView {
     data: Entity<Model>,
     scope: Scope,
+    collapsed: HashSet<(Scope, i64)>,
     history: Entity<HistoryView>,
     capture: Entity<InputState>,
     detail: Option<Detail>,
@@ -110,6 +135,7 @@ impl MainView {
         Self {
             data,
             scope: Scope::Today,
+            collapsed: HashSet::new(),
             history,
             capture,
             detail: None,
@@ -158,13 +184,14 @@ impl MainView {
         }
         let model = self.data.read(cx);
         let (project, date) = match self.scope {
-            Scope::History => return,
+            Scope::History | Scope::Completed => return,
             Scope::Today => (INBOX, Some(model.date.as_str())),
             Scope::All => (INBOX, None),
             Scope::Project(project) => (project, None),
         };
         let result = model.store.create_plan(project, &title, "", date);
         if self.changed(result, cx).is_some() {
+            self.collapsed.remove(&(self.scope, project));
             self.capture
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
@@ -314,13 +341,21 @@ impl MainView {
             Scope::Today => ("today".to_owned(), IconName::Sun),
             Scope::History => ("history".to_owned(), IconName::Calendar),
             Scope::All => ("all".to_owned(), IconName::FileText),
+            Scope::Completed => ("completed".to_owned(), IconName::CircleCheck),
             Scope::Project(INBOX) => ("inbox".to_owned(), IconName::Inbox),
             Scope::Project(id) => (format!("project-{id}"), IconName::Folder),
         };
         let selected = !self.settings && scope == self.scope;
+        let name = name.into();
         div()
             .id(id)
             .role(Role::Button)
+            .aria_selected(selected)
+            .aria_label(match count {
+                Some(n) if scope == Scope::Completed => format!("{name}，{n} 项"),
+                Some(n) => format!("{name}，{n} 项未完成"),
+                None => name.to_string(),
+            })
             .h(px(42.))
             .flex_shrink_0()
             .px_3()
@@ -338,10 +373,11 @@ impl MainView {
             } else {
                 MUTED
             })))
-            .child(div().flex_1().min_w_0().truncate().child(name.into()))
+            .child(div().flex_1().min_w_0().truncate().child(name))
             .when_some(count, |row, count| {
                 row.child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(rgb(if selected { FOREST } else { MUTED }))
                         .child(count.to_string()),
@@ -352,24 +388,19 @@ impl MainView {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.data.read(cx);
-        let today = model
-            .plans
-            .iter()
-            .filter(|plan| !plan.completed && plan.in_today)
-            .count();
-        let total = model.plans.iter().filter(|plan| !plan.completed).count();
-        let projects: Vec<_> = model
-            .projects
-            .iter()
-            .map(|project| {
-                let count = model
-                    .plans
-                    .iter()
-                    .filter(|plan| plan.project_id == project.id && !plan.completed)
-                    .count();
-                (project.id, project.name.clone(), count)
-            })
-            .collect();
+        let mut today = 0;
+        let mut completed = 0;
+        let mut pending = HashMap::new();
+        for plan in &model.plans {
+            if plan.completed {
+                completed += 1;
+            } else {
+                today += usize::from(plan.in_today);
+                *pending.entry(plan.project_id).or_insert(0) += 1;
+            }
+        }
+        let total = model.plans.len() - completed;
+        let projects = model.projects.clone();
 
         div()
             .flex()
@@ -390,6 +421,7 @@ impl MainView {
                     .gap_1()
                     .child(self.nav(Scope::Today, "今天", Some(today), cx))
                     .child(self.nav(Scope::All, "全部计划", Some(total), cx))
+                    .child(self.nav(Scope::Completed, "已完成", Some(completed), cx))
                     .child(self.nav(Scope::History, "今日历史", None, cx)),
             )
             .child(
@@ -454,8 +486,9 @@ impl MainView {
                             .min_h_0()
                             .overflow_y_scroll()
                             .gap_1()
-                            .children(projects.into_iter().map(|(id, name, count)| {
-                                self.nav(Scope::Project(id), name, Some(count), cx)
+                            .children(projects.into_iter().map(|project| {
+                                let count = pending.get(&project.id).copied().unwrap_or(0);
+                                self.nav(Scope::Project(project.id), project.name, Some(count), cx)
                             })),
                     ),
             )
@@ -484,13 +517,13 @@ impl MainView {
         self.changed(result, cx);
     }
 
-    fn task_row(&self, plan: &Plan, cx: &mut Context<Self>) -> AnyElement {
+    fn task_row(&self, plan: &Plan, cx: &Context<Self>) -> AnyElement {
         let id = plan.id;
         let done = plan.completed;
         let in_today = plan.in_today;
         let progress = plan.steps.iter().filter(|step| step.completed).count();
         let mut info = Vec::new();
-        if !matches!(self.scope, Scope::Project(_))
+        if self.scope == Scope::Today
             && let Some(project) = self
                 .data
                 .read(cx)
@@ -580,6 +613,69 @@ impl MainView {
             .into_any_element()
     }
 
+    fn plan_rows(&self, plans: &[&Plan], cx: &Context<Self>) -> Vec<AnyElement> {
+        if !self.scope.grouped() {
+            return plans.iter().map(|plan| self.task_row(plan, cx)).collect();
+        }
+
+        // Preserve the sidebar order and the existing due-date order within each project.
+        let mut groups: HashMap<i64, Vec<&Plan>> = HashMap::new();
+        for &plan in plans {
+            groups.entry(plan.project_id).or_default().push(plan);
+        }
+        let mut rows = Vec::new();
+        for project in &self.data.read(cx).projects {
+            let Some(items) = groups.remove(&project.id) else {
+                continue;
+            };
+            let key = (self.scope, project.id);
+            let collapsed = self.collapsed.contains(&key);
+            let chevron = if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            rows.push(
+                div()
+                    .id(("project-group", project.id as u64))
+                    .role(Role::Button)
+                    .aria_label(format!("{}，{} 项计划", project.name, items.len()))
+                    .aria_expanded(!collapsed)
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .h(px(36.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(HOVER)))
+                    .active(|row| row.bg(rgb(ACCENT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed.insert(key) {
+                            this.collapsed.remove(&key);
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(chevron).size(px(16.)).text_color(rgb(FOREST)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_semibold()
+                            .child(project.name.clone()),
+                    )
+                    .child(count_badge(items.len().to_string()))
+                    .child(div().flex_1().h(px(1.)).bg(rgb(LINE)))
+                    .into_any_element(),
+            );
+            if !collapsed {
+                rows.extend(items.into_iter().map(|plan| self.task_row(plan, cx)));
+            }
+        }
+        rows
+    }
+
     fn overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.data.read(cx);
         let project = match self.scope {
@@ -594,48 +690,56 @@ impl MainView {
             Scope::History => unreachable!("history has its own view"),
             Scope::Today => "今天".to_owned(),
             Scope::All => "全部计划".to_owned(),
+            Scope::Completed => "已完成".to_owned(),
             Scope::Project(_) => project
                 .as_ref()
                 .map(|project| project.name.clone())
                 .unwrap_or_default(),
         };
-        let date = LocalDate::formatted(&model.date);
         let plans: Vec<_> = model
             .plans
             .iter()
             .filter(|plan| match self.scope {
                 Scope::History => false,
                 Scope::Today => plan.in_today,
-                Scope::All => true,
-                Scope::Project(id) => plan.project_id == id,
+                Scope::All => !plan.completed,
+                Scope::Completed => plan.completed,
+                Scope::Project(id) => plan.project_id == id && !plan.completed,
             })
-            .cloned()
             .collect();
-        let done = plans.iter().filter(|plan| plan.completed).count();
-        let ratio = if plans.is_empty() {
-            0.
-        } else {
-            done as f32 / plans.len() as f32
-        };
 
-        let mut header = div().flex().items_center().justify_between().gap_2().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_2xl()
-                .font_semibold()
-                .truncate()
-                .child(title),
-        );
-        if !matches!(self.scope, Scope::Project(id) if id != INBOX) {
-            header = header.child(
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .min_h(px(32.))
+            .flex_shrink_0()
+            .child(
                 div()
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(date),
-            );
-        }
+                    .min_w_0()
+                    .text_2xl()
+                    .font_semibold()
+                    .truncate()
+                    .child(title),
+            )
+            .when(self.scope != Scope::Today, |row| {
+                let status = if self.scope == Scope::Completed {
+                    "已完成"
+                } else {
+                    "未完成"
+                };
+                row.child(count_badge(format!("{} 项{status}", plans.len())))
+            })
+            .child(div().flex_1())
+            .when(self.scope == Scope::Today, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(LocalDate::formatted(&model.date)),
+                )
+            });
         if let Some(project) = project.filter(|project| project.id != INBOX) {
             if self.confirm_project_delete {
                 header = div().flex().flex_wrap().gap_1();
@@ -645,7 +749,8 @@ impl MainView {
             header = header.child(
                 div()
                     .flex()
-                    .gap_1()
+                    .flex_shrink_0()
+                    .gap_2()
                     .when(!self.confirm_project_delete, |row| {
                         row.child(subtle("rename-project", "重命名").on_click(cx.listener(
                             move |this, _, window, cx| {
@@ -701,7 +806,9 @@ impl MainView {
             .min_w_0()
             .min_h_0()
             .child(header)
-            .when(!plans.is_empty(), |body| {
+            .when(self.scope == Scope::Today && !plans.is_empty(), |body| {
+                let done = plans.iter().filter(|plan| plan.completed).count();
+                let ratio = done as f32 / plans.len() as f32;
                 body.child(
                     div()
                         .flex()
@@ -727,25 +834,33 @@ impl MainView {
                         .child(format!("{:.0}%", ratio * 100.)),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.capture)))
-                    .child(
-                        action("add-plan", "添加", cx)
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _, window, cx| this.add_plan(window, cx))),
-                    ),
-            )
+            .when(self.scope != Scope::Completed, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.capture)))
+                        .child(
+                            action("add-plan", "添加", cx)
+                                .icon(IconName::Plus)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.add_plan(window, cx)),
+                                ),
+                        ),
+                )
+            })
             .when_some(
                 self.error.as_ref().or(model.error.as_ref()),
                 |body, message| body.child(notice(message)),
             )
             .child(
                 div()
-                    .id("plan-scroll")
+                    .id(match self.scope {
+                        Scope::All => "pending-scroll",
+                        Scope::Completed => "completed-scroll",
+                        _ => "plan-scroll",
+                    })
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -753,6 +868,7 @@ impl MainView {
                     .flex_1()
                     .overflow_y_scroll()
                     .when(plans.is_empty(), |list| {
+                        let (heading, hint) = self.scope.empty_message(&model.plans);
                         list.child(
                             div()
                                 .flex()
@@ -768,23 +884,11 @@ impl MainView {
                                         .h(px(116.))
                                         .flex_shrink_0(),
                                 )
-                                .child(div().mt_2().text_lg().font_semibold().child(
-                                    match self.scope {
-                                        Scope::Today | Scope::History => "今天还没有计划",
-                                        Scope::All => "还没有计划",
-                                        Scope::Project(_) => "这个项目还没有计划",
-                                    },
-                                ))
-                                .child(div().text_sm().text_color(rgb(MUTED)).child(
-                                    if self.scope == Scope::Today {
-                                        "在上方添加，或点击其他计划旁的太阳图标。"
-                                    } else {
-                                        "在上方输入计划，按 Enter 添加。"
-                                    },
-                                )),
+                                .child(div().mt_2().text_lg().font_semibold().child(heading))
+                                .child(div().text_sm().text_color(rgb(MUTED)).child(hint)),
                         )
                     })
-                    .children(plans.iter().map(|plan| self.task_row(plan, cx))),
+                    .children(self.plan_rows(&plans, cx)),
             )
     }
 
@@ -1181,6 +1285,20 @@ impl MainView {
             )
             .child(subtle("exit-app", "退出日程簿").on_click(|_, _, cx| cx.quit()))
     }
+}
+
+fn count_badge(label: String) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .rounded_full()
+        .bg(rgb(ACCENT))
+        .px_2()
+        .py(px(2.))
+        .text_xs()
+        .font_medium()
+        .text_color(rgb(FOREST))
+        .child(label)
 }
 
 struct LocalDate;

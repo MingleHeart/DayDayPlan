@@ -1,6 +1,6 @@
 [package]
 name = "dayplan"
-version = "0.3.0"
+version = "0.4.0"
 description = "Local Windows project and task planner with a stdio MCP server"
 license = "MIT"
 repository = "https://github.com/MingleHeart/DayDayPlan"

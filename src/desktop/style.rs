@@ -3,6 +3,7 @@ use gpui_kit::{
     component::{
         IconName, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
+        tooltip::Tooltip,
     },
     *,
 };
@@ -63,8 +64,12 @@ pub fn check(id: impl Into<ElementId>, completed: bool, cx: &App) -> Button {
     } else {
         ("标记完成", CARD, MUTED)
     };
-    Button::new(id)
-        .tooltip(label)
+    // A completion click can remove the whole row. Tie the tooltip to its element lifetime.
+    let mut button = Button::new(id);
+    button
+        .interactivity()
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx));
+    button
         .accessibility_label(label)
         .toggled(completed)
         .custom(
